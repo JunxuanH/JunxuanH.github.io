@@ -1,6 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { createContent } from './content';
 import { boot } from './boot';
+import { createWarmup, collectTextures, shareBufferShaders } from './warmup';
 import { landing } from './landing';
 import { dedupeMaterials } from './districts/shared';
 import { createLightPool } from './lights';
@@ -86,6 +87,7 @@ export async function start(root: HTMLElement) {
   const narrow = matchMedia('(max-width: 760px)').matches;
   const renderer = new THREE.WebGPURenderer({ antialias: false, powerPreference: 'high-performance' });
   await renderer.init();
+  shareBufferShaders(renderer);
   boot.phase('renderer up', 0.05);
   const isWebGPU = (renderer.backend as any).isWebGPUBackend === true;
   // Default to medium on WebGPU: same look as high minus grain/CA/sharpen at roughly half the frame cost.
@@ -586,6 +588,7 @@ export async function start(root: HTMLElement) {
     wrap(r._geometries, 'updateForRender', 'geometries'); wrap(r._bindings, 'updateForRender', 'bindings'); wrap(r._objects, 'get', 'objects');
     wrap(r.backend, 'draw', 'draw'); wrap(r.backend, 'createRenderPipeline', 'gpuPipeline'); wrap(r.backend, 'createTexture', 'gpuTexture'); wrap(r.backend, 'updateTexture', 'gpuTexUpload');
   }
+  const warmup = createWarmup(renderer, () => landing.breathe());
   // Pre-warm: real frames from every key pose with the whole city visible, so three builds and caches
   // every material/render object now (behind the boot bar) instead of the first time a district scrolls
   // into view. Backgrounding this proved unreliable (three keys the cache per render pass); a slightly
@@ -607,19 +610,41 @@ export async function start(root: HTMLElement) {
     // chunk), yields until the loop has presented new frames, then renders the whole pose once for the combinations.
     // Visibility only toggles meshes; lights stay put, so program keys are unchanged.
     boot.warming(true);
+    // Pipelines do not depend on resolution, so warm up on a thumbnail (hidden by the overlay): at full size, shading
+    // these frames is what held up the GPU, and with it every frame of the loading animation.
+    renderer.setPixelRatio(Math.min(dpr, 64 / Math.min(innerWidth, innerHeight)));
+    renderer.setSize(innerWidth, innerHeight);
     // Chunk size adapts to what the device actually does. A desktop compiles four materials in a
     // few milliseconds; a phone can spend most of a second on one. Measuring and halving keeps the
     // longest blocking task short enough that the overlay's own animation never visibly stalls.
-    let chunk = narrow || tier === 'low' ? 1 : 4;
-    const CHUNK_BUDGET = 90; // ms per blocking batch before backing off
+    const small = narrow || tier === 'low';
+    let chunk = small ? 1 : 4;
+    const IN_FLIGHT = small ? 6 : 24; // pipelines left compiling while the next batch is prepared
+    const CHUNK_BUDGET = 50; // ms per blocking batch before backing off
     const seen = new Set<string>();
+    // Everything three builds a separate shader for: a coarser key leaves the rest to the pose's one full render, which
+    // then builds them all in a single blocking go (RenderObject.getMaterialCacheKey).
+    const layoutOf = (g: any) => Object.keys(g?.attributes ?? {}).sort().map((n) => { const a = g.attributes[n]; return `${n}${a.data?.stride ?? ''}.${a.offset ?? ''}.${a.itemSize}${a.normalized ? 'n' : ''}`; }).join() + (g?.index ? 'i' : '') + (Object.keys(g?.morphAttributes ?? {}).length ? g.uuid : '');
     const keyOf = (o: any) => {
       const mats = Array.isArray(o.material) ? o.material : [o.material];
-      return mats.map((m: any) => m?.uuid).join('+') + (o.isSkinnedMesh ? ':s' : o.isInstancedMesh ? ':i' : o.isPoints ? ':p' : o.isLine ? ':l' : o.isSprite ? ':sp' : '');
+      return mats.map((m: any) => m?.uuid).join('+') + (o.isSkinnedMesh ? ':s' : o.isInstancedMesh ? ':i' : o.isPoints ? ':p' : o.isLine ? ':l' : o.isSprite ? ':sp' : '') + `|${layoutOf(o.geometry)}|${o.isInstancedMesh || o.count > 1 ? o.uuid : ''}|${o.skeleton?.bones.length ?? ''}|${o.receiveShadow}`;
     };
     const visibleInScene = (o: THREE.Object3D) => { for (let a: THREE.Object3D | null = o; a; a = a.parent) if (!a.visible) return false; return true; };
+    // Textures first, a few milliseconds per frame, while no compile is queued for an upload to wait on.
+    boot.phase('uploading textures', 0.86);
+    await landing.breathe();
+    const textures = collectTextures(meshes);
+    for (let i = 0, slice = performance.now(); i < textures.length; i++) {
+      renderer.initTexture(textures[i]);
+      if (performance.now() - slice < 10) continue;
+      boot.progress(0.86 + (0.02 * i) / textures.length);
+      await landing.breathe();
+      slice = performance.now();
+    }
+    await warmup.drained();
+    if (params.has('prof')) console.info('[night] pre-warm textures', textures.length, Math.round(performance.now() - t0), 'ms');
     for (let i = 0; i < poses.length; i++) {
-      boot.phase(`compiling shaders ${i + 1}/${poses.length}`, 0.86 + (0.1 * i) / poses.length);
+      boot.phase(`compiling shaders ${i + 1}/${poses.length}`, 0.88 + (0.08 * i) / poses.length);
       await landing.breathe(); // paint the label, let the landing car draw a frame
       const pp = poses[i];
       districts.update(0, pp);
@@ -637,34 +662,49 @@ export async function start(root: HTMLElement) {
       for (const o of shown) { const k = keyOf(o); if (!seen.has(k + pass)) { seen.add(k + pass); seen.add(k); fresh.push(o); } }
       if (fresh.length > chunk) {
         for (const o of shown) o.visible = false;
-        for (let c = 0; c < fresh.length; c += chunk) {
-          const batch = fresh.slice(c, c + chunk);
+        // A batch's pipelines finish a few frames after it is requested, so keep it on screen until they have been used:
+        // hidden at once, every new program would be drawn for the first time in the pose's full render.
+        const trail: THREE.Object3D[][] = [];
+        for (let c = 0, size = 0; c < fresh.length; c += size) {
+          size = chunk; // `chunk` adapts below; step by what this batch actually took
+          const batch = fresh.slice(c, c + size);
           for (const o of batch) o.visible = true;
           const tc = performance.now();
-          // Warm the actual render passes in bounded batches. Do not await compileAsync:
-          // mobile drivers can leave its pipeline promises pending, trapping boot indefinitely.
-          // A timeout is not a safe fallback because compilation mutates shared renderer state.
-          pipeline.render();
+          // Warm the actual render passes in bounded batches. Not compileAsync: it covers a single pass, and
+          // mobile drivers can leave its promises pending for good. warmup.ts makes these renders request their
+          // pipelines asynchronously and builds any that never come back.
+          warmup.render(pipeline);
           if (params.has('prof') && performance.now() - tc > 150) console.info('[night] pre-warm chunk', Math.round(performance.now() - tc), 'ms', batch.map((o: any) => `${o.name || o.type}/${(Array.isArray(o.material) ? o.material[0] : o.material)?.type}`).join(', '));
-          for (const o of batch) o.visible = false;
           const spent = performance.now() - tc;
           if (spent > CHUNK_BUDGET && chunk > 1) chunk = Math.max(1, chunk >> 1);
           else if (spent < CHUNK_BUDGET / 4 && chunk < 8) chunk++;
-          boot.progress(.86 + .1 * (i + .9 * Math.min(1, (c + chunk) / fresh.length)) / poses.length);
           await landing.breathe();
+          trail.push(batch);
+          if (trail.length > 4) for (const o of trail.shift()!) o.visible = false;
+          await warmup.settle(IN_FLIGHT); // the driver's backlog is bounded here, so batches need not shrink for it
+          boot.progress(.88 + .08 * (i + .9 * Math.min(1, (c + batch.length) / fresh.length)) / poses.length);
         }
         for (const o of shown) o.visible = true;
       }
+      await warmup.settle();
       await landing.breathe();
-      pipeline.render();
+      const tf = performance.now();
+      warmup.render(pipeline);
+      if (params.has('prof') && performance.now() - tf > 150) console.info('[night] pre-warm full render', pp, Math.round(performance.now() - tf), 'ms');
+      await warmup.settle();
       if (params.has('prof')) console.info('[night] pre-warm pose', pp, Math.round(performance.now() - tp), 'ms', fresh.length, 'new');
     }
     meshes.forEach((o, i) => { o.frustumCulled = culled[i]; });
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(innerWidth, innerHeight);
     console.info('[night] pre-warm', Math.round(performance.now() - t0), 'ms', params.has('prof') ? Object.entries(stages).map(([k, v]) => `${k}=${Math.round(v)}`).join(' ') : '');
   }
   boot.warming(false);
   boot.phase('first light', 0.97);
   let firstFrame = true;
+  // The overlay lifts only over a city that is already running: nothing compiling, the GPU caught up, a few frames shown.
+  let steady = 0, checking = false;
+  const revealBy = performance.now() + 20000;
   let heroAlpha = 1;
 
   // ---------- journey: ride at p (the hero, or a `?p=` override) until the nav or the hero button pans somewhere
@@ -848,8 +888,13 @@ export async function start(root: HTMLElement) {
     timed('audio', () => audio.update(p));
     const t0 = performance.now();
     timed('render', () => pipeline.render());
-    if (firstFrame) {
-      firstFrame = false; boot.done();
+    if (firstFrame && !checking) {
+      steady = warmup.pending ? 0 : steady + 1;
+      checking = true;
+      void warmup.settle().then(() => warmup.drained()).then(() => { checking = false; });
+    }
+    if (firstFrame && (steady > 3 || performance.now() > revealBy)) {
+      firstFrame = false; warmup.dispose(); void warmup.settle(); boot.done();
       if (params.has('prof')) {
         const vis = (o: THREE.Object3D) => { for (let a: THREE.Object3D | null = o; a; a = a.parent) if (!a.visible) return false; return true; };
         const now: string[] = []; scene.traverse((o: any) => { if (o.isLight && vis(o)) now.push(o.type + '#' + o.id); });
